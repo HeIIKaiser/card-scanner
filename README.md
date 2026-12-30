@@ -18,6 +18,7 @@ with an empty list. Export first.
 - `recognise.worker.js` finds the card, straightens it and compares it with the card list.
 - `lib/catalog-v2.js` downloads the card list for the chosen game and keeps it on the phone.
 - `lib/store.js` keeps scans and photos in the browser's storage on the phone.
+- `lib/drive.js` sends everything to Google Drive.
 - `lib/xlsx.js` writes the Excel file and `lib/zip.js` packs the photos.
 
 ## Installing and updating on a server with SSH
@@ -37,6 +38,17 @@ To update:
 ```bash
 cd ~/apps/card-scanner && bash deploy/update.sh
 ```
+
+## Google Drive
+
+"Send to Google Drive" needs a one-time setup, done with the Google account whose Drive is used:
+
+1. [Enable the Google Drive API](https://console.cloud.google.com/flows/enableapi?apiid=drive.googleapis.com) in a new project.
+2. In [Google Auth Platform](https://console.cloud.google.com/auth/overview), fill in the app name and email. As audience choose
+   Personal: only your own account can sign in, and Google asks for no review.
+3. Under [Clients](https://console.cloud.google.com/auth/clients), create a client of type "Web application" and add the page's
+   address (for example `https://tcgscanner.arpo.cc`, without a slash at the end) under "Authorized JavaScript origins".
+4. Put the client ID in `config.js`. The client secret is not used.
 
 ## Known limits
 

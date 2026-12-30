@@ -1,7 +1,9 @@
 import { DropDetector } from "./lib/drop-detector.js";
-import { makeXlsx } from "./lib/xlsx.js";
+import { makeSmallXlsx, makeXlsx } from "./lib/xlsx.js";
 import { zip } from "./lib/zip.js";
 import * as store from "./lib/store.js";
+import * as drive from "./lib/drive.js";
+import { GOOGLE_CLIENT_ID } from "./config.js";
 
 const $ = (id) => document.getElementById(id);
 const LANGUAGES = ["English", "German", "French", "Italian", "Spanish", "Portuguese", "Dutch", "Polish", "Czech", "Hungarian", "Russian", "Japanese", "Korean", "Chinese", "Other"];
@@ -357,6 +359,8 @@ $("more").onclick = () => { shown += 60; drawList(); };
 function openList() {
   $("filter").value = scans.some((scan) => scan.status === "check") ? "check" : "all";
   shown = 60;
+  $("drive").hidden = !GOOGLE_CLIENT_ID;
+  if (GOOGLE_CLIENT_ID) drive.loadGoogle().catch(() => {}); // ready before the button is tapped
   show("list");
   drawList();
 }
@@ -383,6 +387,7 @@ function drawList() {
   }));
   $("more").hidden = visible.length <= shown;
   $("export").disabled = $("photos").disabled = !scans.length;
+  $("drive").disabled = !scans.length || sending;
 }
 
 let editing;
@@ -458,6 +463,8 @@ $("ask").addEventListener("close", async () => {
   if ($("ask").returnValue !== "yes") return;
   try {
     await store.deleteAll();
+    localStorage.removeItem("collection"); // the next cards get a new folder in Drive
+    $("driveState").hidden = true;
     scans = [];
     drawList();
   } catch (error) { fail(error); }
@@ -560,3 +567,53 @@ async function preparePhotos(button, label, part) {
   button.className = "main";
   button.onclick = () => saveFile(blob, name).catch(fail);
 }
+
+/* ---------- Google Drive ---------- */
+
+let sending = false;
+
+// All cards scanned since the last "Delete all scans" share one Drive folder.
+function collection() {
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem("collection")); } catch { /* none yet */ }
+  if (!saved?.key) {
+    const time = new Date().toTimeString().slice(0, 5).replace(":", ".");
+    saved = { key: crypto.randomUUID(), name: `Cards ${today()} ${time}` };
+    localStorage.setItem("collection", JSON.stringify(saved));
+  }
+  return saved;
+}
+
+$("drive").onclick = async () => {
+  if (sending) return;
+  const state = $("driveState");
+  const say = (text) => { state.hidden = false; state.textContent = text; };
+  sending = true;
+  $("drive").disabled = $("clear").disabled = true;
+  try {
+    const signedIn = drive.signIn(GOOGLE_CLIENT_ID); // first, while the tap still counts
+    say("Waiting for Google");
+    await signedIn;
+    await keepAwake();
+    say("Sending the Excel file");
+    const link = await drive.sendAll({
+      ...collection(),
+      excel: await makeSmallXlsx(sheets()),
+      photos: scans.filter((scan) => scan.status !== "reading").map((scan) => ({ name: photoName(scan), read: () => store.getPhoto(scan.id) })),
+      onProgress: (done, all) => say(`Sending photos: ${done} of ${all}. Keep this page open.`),
+    });
+    say("Everything is in Google Drive. ");
+    state.append(Object.assign(document.createElement("a"), { href: link, target: "_blank", rel: "noopener", textContent: "Open the folder" }));
+  } catch (error) {
+    console.error(error);
+    say(error.message);
+  } finally {
+    sending = false;
+    $("clear").disabled = false;
+    $("drive").disabled = !scans.length;
+    if (!stream) {
+      wakeLock?.release?.();
+      wakeLock = undefined;
+    }
+  }
+};
