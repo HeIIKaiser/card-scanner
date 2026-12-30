@@ -4,8 +4,8 @@
 // in:  { type: "load", game } · { type: "identify", id, bitmap, set } · { type: "find", id, text } · { type: "sets", text }
 // out: progress · ready · identified · found · setsFound · error
 
-import * as ort from "./vendor/ort.wasm.min.mjs";
-import { BrowserCatalogV2 } from "./lib/catalog-v2.mjs";
+import * as ort from "./vendor/ort.wasm.min.js";
+import { BrowserCatalogV2 } from "./lib/catalog-v2.js";
 
 const DETECT = 384;
 const EMBED = 448;
@@ -15,7 +15,11 @@ const MIN_SHARPNESS = 0.02;
 const MEAN = [0.485, 0.456, 0.406];
 const STD = [0.229, 0.224, 0.225];
 
-ort.env.wasm.wasmPaths = new URL("./vendor/", import.meta.url).href;
+// The .mjs file is renamed to .js because some web hosts serve .mjs with a type browsers refuse.
+ort.env.wasm.wasmPaths = {
+  mjs: new URL("./vendor/ort-wasm-simd-threaded.js", import.meta.url).href,
+  wasm: new URL("./vendor/ort-wasm-simd-threaded.wasm", import.meta.url).href,
+};
 ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(navigator.hardwareConcurrency || 1, 4) : 1;
 
 let detector;

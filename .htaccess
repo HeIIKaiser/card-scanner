@@ -1,0 +1,12 @@
+# For Apache web hosting. Each part is skipped if the host does not offer it.
+<IfModule mod_mime.c>
+  AddType text/javascript .js
+  AddType application/wasm .wasm
+  AddType application/octet-stream .onnx
+</IfModule>
+<IfModule mod_headers.c>
+  # Check for a newer version of the app on every visit.
+  <FilesMatch "\.(html|css|js)$">
+    Header set Cache-Control "no-cache"
+  </FilesMatch>
+</IfModule>
