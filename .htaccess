@@ -10,3 +10,8 @@
     Header set Cache-Control "no-cache"
   </FilesMatch>
 </IfModule>
+# Keep the repository's own files private when the site runs from a git clone.
+<IfModule mod_alias.c>
+  RedirectMatch 404 /\.git
+  RedirectMatch 404 /(test|deploy)/
+</IfModule>

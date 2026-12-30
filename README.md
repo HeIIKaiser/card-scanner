@@ -20,6 +20,24 @@ with an empty list. Export first.
 - `lib/store.js` keeps scans and photos in the browser's storage on the phone.
 - `lib/xlsx.js` writes the Excel file and `lib/zip.js` packs the photos.
 
+## Installing and updating on a server with SSH
+
+Same layout as on Websupport for the other apps: the code in `~/apps`, and the
+subdomain's folder as a link to it. Create the subdomain first, then:
+
+```bash
+mkdir -p ~/apps && cd ~/apps
+git clone https://github.com/HeIIKaiser/card-scanner.git
+mv ~/arpo.cc/sub/tcgscanner ~/tcgscanner-placeholder-backup
+cd ~/arpo.cc/sub && ln -s ../../apps/card-scanner tcgscanner
+```
+
+To update:
+
+```bash
+cd ~/apps/card-scanner && bash deploy/update.sh
+```
+
 ## Known limits
 
 - `SURE_SCORE` and `SURE_LEAD` in `app.js` are guesses until tested with real photos.
