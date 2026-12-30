@@ -15,6 +15,7 @@ const GAMES = { pokemon: "Pokémon", "pokemon-japan": "Pokémon (Japanese)", yug
 const SURE_SCORE = 0.7; // from here on a match is good
 const FAIR_SCORE = 0.6; // from here on it is good if nothing else comes close
 const FAIR_LEAD = 0.1;
+const FAIR_SCORE_IN_SET = 0.5; // with a set chosen there are far fewer cards to mix up
 const SURE_LEAD = 0.05; // smaller lead over the next printing means they look alike
 const REPRINT_LEAD = 0.12; // the same, when the next printing has the same name
 
@@ -211,6 +212,7 @@ function resume() {
   detector.reset();
   scanning = true;
   again = false;
+  covered = false;
   $("repeat").hidden = true;
   $("pause").textContent = "Pause";
   setStatus("busy", "Hold still, looking at the tray");
@@ -247,9 +249,11 @@ function look(video) {
   const event = detector.push(grey(probeContext, probe.width, probe.height), performance.now());
   if (event === "ready") capture("tray").catch(fail);
   else if (event === "moving") setStatus("busy", "Wait");
-  else if (event === "card") capture().catch(fail);
-  else if (event === "unchanged") {
-    offerCopy();
+  else if (event === "card") {
+    covered ||= detector.covered;
+    capture().catch(fail);
+  } else if (event === "unchanged") {
+    if (detector.covered) offerCopy();
     ready();
   }
 }
@@ -281,6 +285,7 @@ function grey(context, width, height) {
 let captures = 0;
 let reading = 0;
 let again = false;
+let covered = false; // something fell past the camera since the last photo
 async function capture(mode = "drop") {
   if (capturing) return;
   if (reading >= 3 && mode !== "force") { // slow phone: look again when it has caught up
@@ -288,6 +293,8 @@ async function capture(mode = "drop") {
     return;
   }
   capturing = true;
+  const passed = covered;
+  covered = false;
   try {
     let best;
     for (let i = 0; i < 3; i += 1) {
@@ -301,7 +308,7 @@ async function capture(mode = "drop") {
     }
     const scan = { batch: batch.name, game: batch.game, set: batch.set, language: batch.language, condition: batch.condition, finish: batch.finish, first: batch.first, time: Date.now(), status: "check", why: "", card: null, matches: [], score: null };
     captures += 1;
-    recognise(scan, best.bitmap, mode, captures); // carries on while the next card falls
+    recognise(scan, best.bitmap, mode, captures, passed); // carries on while the next card falls
   } finally {
     capturing = false;
     ready();
@@ -329,9 +336,9 @@ function sharpness(bitmap) {
 
 // Decisions are made in the order the photos were taken.
 let decided = Promise.resolve();
-function recognise(scan, bitmap, mode, number) {
+function recognise(scan, bitmap, mode, number, passed) {
   reading += 1;
-  const answer = ask({ type: "identify", id: number, set: scan.set, mode, bitmap }, [bitmap]);
+  const answer = ask({ type: "identify", id: number, set: scan.set, mode, covered: passed, bitmap }, [bitmap]);
   answer.catch(() => {}); // handled below
   decided = decided.then(async () => {
     let result;
@@ -340,7 +347,7 @@ function recognise(scan, bitmap, mode, number) {
     } catch (error) {
       result = { kind: mode === "tray" ? "tray" : "new", error };
     }
-    await decide(scan, result, mode, number);
+    await decide(scan, result, mode, number, passed);
   }).catch(fail).finally(() => {
     reading -= 1;
     if (again && scanning) {
@@ -350,18 +357,17 @@ function recognise(scan, bitmap, mode, number) {
   });
 }
 
-async function decide(scan, result, mode, number) {
+async function decide(scan, result, mode, number, passed) {
   if (result.kind === "tray") return;
-  if (result.kind === "none" || (result.kind === "poor" && scanning)) {
-    // Blurred, a hand in the way, or an empty tray. Look again unless a newer photo exists.
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    if (!scanning || capturing || number !== captures) return;
-    if (mode === "drop") return capture("last");
+  if (result.kind === "none") {
+    // A hand in the way or an empty tray.
+    covered ||= passed; // the next photo still has to know
+    if (mode === "drop") return lookAgain(number, "last");
     $("lastInfo").textContent = "No card seen. If there is one, tap Take photo now.";
     return;
   }
   scan.matches = (result.matches ?? []).map((match) => ({ ...match, score: Math.round(match.score * 1000) / 1000 }));
-  Object.assign(scan, result.error ? { why: `Reading failed: ${result.error.message}` } : judge(result.found, scan.matches, result.outside));
+  Object.assign(scan, result.error ? { why: `Reading failed: ${result.error.message}` } : judge(result.found, scan.matches, result.outside, scan.set));
 
   if (result.kind === "same") {
     const last = lastCounted;
@@ -373,13 +379,21 @@ async function decide(scan, result, mode, number) {
       await store.saveScan(last);
       showLatest(last);
     }
-    offerCopy();
+    if (result.unsure) offerCopy();
     return;
   }
   scan.id = await store.addScan(scan);
   if (result.photo) await store.savePhoto(scan.id, result.photo);
   await count(scan);
   if (scan.status === "check") beep(330, 0.2, 0.12);
+  if (result.poor) lookAgain(number, "drop"); // a better photo replaces this one
+}
+
+// Takes another photo a moment later, unless a newer one exists by then.
+function lookAgain(number, mode) {
+  setTimeout(() => {
+    if (scanning && !capturing && number === captures) capture(mode).catch(fail);
+  }, 500);
 }
 
 async function count(scan) {
@@ -395,11 +409,11 @@ async function count(scan) {
 // Card lists write names like "Pikachu - 005/128" or "Pikachu (Staff)".
 const plainName = (card) => card.name.replace(/\s*(\(.*\)|\[.*\]|- [\w/]*\d[\w/]*)\s*/g, " ").trim().toLowerCase();
 
-function judge(found, matches, outside) {
+function judge(found, matches, outside, set) {
   if (!found) return { status: "check", why: "No card found in the photo", card: null, score: null };
   const [first, second] = matches;
   const base = { card: first ?? null, score: first?.score ?? null };
-  if (!first || first.score < FAIR_SCORE || (first.score < SURE_SCORE && first.score - (second?.score ?? 0) < FAIR_LEAD)) return { ...base, status: "check", why: "Weak match, or the card is face down" };
+  if (!first || first.score < (set ? FAIR_SCORE_IN_SET : FAIR_SCORE) || (first.score < SURE_SCORE && first.score - (second?.score ?? 0) < FAIR_LEAD)) return { ...base, status: "check", why: "Weak match, or the card is face down" };
   if (outside && outside.score - first.score >= SURE_LEAD) return { ...base, status: "check", why: `Looks more like ${outside.name} from ${outside.set || "another set"}` };
   if (matches.slice(1).some((match) => plainName(match) === plainName(first) && first.score - match.score < REPRINT_LEAD)) return { ...base, status: "check", why: "This card has other printings that look alike" };
   if (second && first.score - second.score < SURE_LEAD) return { ...base, status: "check", why: "Several printings look alike" };

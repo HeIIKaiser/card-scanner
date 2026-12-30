@@ -1,7 +1,7 @@
 // Finds the card in a photo, straightens it and looks it up in the catalog.
 // Adapted from CollectorVision's scanner.worker.mjs (AGPL-3.0).
 //
-// in:  { type: "load", game } · { type: "identify", id, bitmap, set, mode } · { type: "find", id, text } · { type: "sets", text }
+// in:  { type: "load", game } · { type: "identify", id, bitmap, set, mode, covered } · { type: "find", id, text } · { type: "sets", text }
 // out: progress · ready · identified · found · setsFound · error
 
 import * as ort from "./vendor/ort.wasm.min.js";
@@ -17,8 +17,9 @@ const MIN_SHARPNESS = 0.02;
 // or more against each other, two different cards 0.70 or less.
 const SAME_KIND = 0.74;
 const MOVED = 0.055; // share of the surroundings that shifted: 0.07 or more for a new copy, 0.03 or less otherwise
-const POOR = 0.5; // best match below this: look again before counting
+const POOR = 0.5; // best match below this: take another photo
 const FLAT = 5.5; // an empty dark tray has less contrast than this, cards had 7.9 or more
+const PLAIN = 0.15; // the same relative to its brightness: a lit tray had 0.09, cards 0.21 or more
 const LOOK = { width: 282, height: 381, margin: 16 }; // small picture used to compare photos
 const MEAN = [0.485, 0.456, 0.406];
 const STD = [0.229, 0.224, 0.225];
@@ -60,7 +61,7 @@ async function handle(data) {
     }
     self.postMessage({ type: "ready", game: data.game, cards: catalog.cards.length });
   } else if (data.type === "identify") {
-    self.postMessage({ type: "identified", id: data.id, ...(await identify(data.bitmap, data.set, data.mode)) });
+    self.postMessage({ type: "identified", id: data.id, ...(await identify(data.bitmap, data.set, data.mode, data.covered)) });
   } else if (data.type === "sets") {
     self.postMessage({ type: "setsFound", sets: findSets(data.text) });
   } else if (data.type === "find") {
@@ -94,13 +95,15 @@ async function loadCatalog(game) {
 // Photos of the card that was counted last (or of the tray at the start), newest
 // first. A new photo that shows the same thing is not another card.
 let seen = [];
+let provisional = false; // the last counted card was hard to read
 
 // mode: "tray"  remember what is there, count nothing
-//       "drop"  something landed; an unreadable photo is reported as "poor"
-//       "last"  the same, but count it even if it is hard to read
+//       "drop"  something may have landed
 //       "force" the person asked for this photo: always count it
-// The result's kind is "new", "same", "poor", "none" (no card) or "tray".
-async function identify(bitmap, set, mode) {
+// covered: whether something passed in front of the camera before this photo.
+// The result's kind is "new", "same", "none" (no card) or "tray". With "same", unsure means
+// that it may be another copy after all. poor asks for another photo.
+async function identify(bitmap, set, mode, covered) {
   const started = performance.now();
   const frame = new OffscreenCanvas(bitmap.width, bitmap.height);
   const context = frame.getContext("2d", { willReadFrequently: true });
@@ -123,19 +126,31 @@ async function identify(bitmap, set, mode) {
   let turned = search(turnedCode);
   const flip = (turned[0]?.score ?? -1) > (upright[0]?.score ?? -1);
   const score = Math.max(upright[0]?.score ?? -1, turned[0]?.score ?? -1);
-  const look = { code: uprightCode, turnedCode, ...smallPicture(pixels, corners) };
+  const best = (flip ? turned : upright)[0]?.id;
+  const look = { best, code: uprightCode, turnedCode, ...smallPicture(pixels, corners) };
   if (mode === "tray") {
+    provisional = false;
     seen = [look];
     return { kind: "tray" };
   }
   let kind = "new";
+  let unsure = false;
   if (mode !== "force") {
-    if (look.contrast < FLAT && score < 0.55) return { kind: "none" };
-    if (seen.some((old) => sameCard(old, look))) kind = "same";
-    else if (mode === "drop" && score < POOR) kind = "poor";
+    if ((look.contrast < FLAT || look.contrast < PLAIN * look.brightness) && score < 0.55) return { kind: "none" };
+    // Another copy has to fall past the camera and shift against the pile below it.
+    // A shaking phone or slide does only one of the two, so then the page asks.
+    const alike = seen.filter((old) => sameKind(old, look, covered));
+    if (alike.length) {
+      const shifted = alike.every((old) => hasShifted(old, look));
+      if (!(shifted && covered)) kind = "same";
+      unsure = shifted || covered;
+    }
+    // A second look at a card that was hard to read the first time.
+    if (kind === "new" && !covered && provisional && seen.length) kind = "same";
   }
   if (kind === "same") seen = [look, ...seen].slice(0, 4);
-  else if (kind === "new") seen = [look];
+  else seen = [look];
+  provisional = kind === "new" ? score < POOR : provisional && score < POOR;
   // With a set chosen, offer only its cards, but report a better match elsewhere.
   let outside = null;
   if (set) {
@@ -147,6 +162,8 @@ async function identify(bitmap, set, mode) {
   const straight = straighten(pixels, flip ? [corners[2], corners[3], corners[0], corners[1]] : corners, PHOTO_W, PHOTO_H);
   return {
     kind,
+    unsure,
+    poor: kind === "new" && provisional,
     found: true,
     matches: flip ? turned : upright,
     outside,
@@ -157,16 +174,18 @@ async function identify(bitmap, set, mode) {
 
 const dot = (a, b) => a.reduce((sum, value, i) => sum + value * b[i], 0);
 
-// Another copy of the same card shifts against the pile below it; a moved camera
-// or a change of light does not do that. When in doubt, say it is the same card:
-// the page then offers to count it.
-function sameCard(old, look) {
+function sameKind(old, look, covered) {
   const alike = dot(old.code, look.code);
-  if (alike < SAME_KIND || dot(old.code, look.turnedCode) > alike) return false;
+  // Reflections move when the slide shakes, so ask for less if nothing fell past.
+  const enough = covered || old.best !== look.best ? SAME_KIND : 0.6;
+  return alike >= enough && dot(old.code, look.turnedCode) <= alike;
+}
+
+function hasShifted(old, look) {
   const there = compare(old.picture, look.picture, LOOK.margin);
   const back = compare(look.picture, old.picture, LOOK.margin);
   const checked = there.checked + back.checked;
-  return !checked || (there.moved + back.moved) / checked < MOVED;
+  return checked > 0 && (there.moved + back.moved) / checked >= MOVED;
 }
 
 // The card and a little of what surrounds it, in grey.
@@ -193,7 +212,7 @@ function smallPicture(pixels, corners) {
       n += 1; sum += v; squares += v * v;
     }
   }
-  return { picture: prepare(grey, width, height), contrast: Math.sqrt(Math.max(0, squares / n - (sum / n) ** 2)) };
+  return { picture: prepare(grey, width, height), brightness: sum / n, contrast: Math.sqrt(Math.max(0, squares / n - (sum / n) ** 2)) };
 }
 
 function tensor(canvas, size) {
