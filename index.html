@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#10231c">
+<title>Card scanner</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="setup" class="view">
+  <h1>Card scanner</h1>
+  <p class="lead">Sort a pile first so that everything below is true for every card in it.</p>
+  <form id="batch">
+    <label class="wide">Where will this pile be stored?
+      <input id="name" required maxlength="40" placeholder="Box 3" autocomplete="off"></label>
+    <label>Game
+      <select id="game"><option value="pokemon">Pokémon</option><option value="pokemon-japan">Pokémon (Japanese)</option><option value="yugioh">Yu-Gi-Oh!</option><option value="mtg">Magic</option></select></label>
+    <label>Set, if all the same
+      <input id="set" maxlength="60" placeholder="Any" autocomplete="off"></label>
+    <label>Language
+      <select id="language"></select></label>
+    <label>Condition
+      <select id="condition"></select></label>
+    <label>Finish
+      <select id="finish"></select></label>
+    <label class="tick"><input type="checkbox" id="first"> First edition</label>
+    <button class="main wide">Start scanning</button>
+  </form>
+  <button id="toList" class="plain">See scanned cards <b id="total">0</b></button>
+  <p class="small">Card recognition by <a href="https://github.com/HanClinto/CollectorVision">CollectorVision</a>, AGPL-3.0. Photos stay on this phone.</p>
+</main>
+
+<main id="scan" class="view" hidden>
+  <div id="stage"><video id="video" playsinline muted></video>
+    <p id="status" role="status">Starting the camera</p></div>
+  <section id="latest"><img id="lastPhoto" alt="" hidden>
+    <div><strong id="lastName">No cards yet</strong><span id="lastInfo">Drop a card and wait for the beep.</span></div>
+    <output id="count">0</output></section>
+  <div id="repeat" hidden><span>The picture did not change. Was that an identical card?</span><button id="countSame">Count it</button></div>
+  <label id="zoomRow" hidden>Zoom <input id="zoom" type="range" step="0.1"></label>
+  <nav><button id="pause">Pause</button><button id="shoot">Take photo now</button><button id="finish-scan">Done</button></nav>
+</main>
+
+<main id="list" class="view" hidden>
+  <header><button id="back" class="plain">Back</button><h1>Scanned cards</h1></header>
+  <div class="bar"><select id="filter" aria-label="Show"><option value="check">To check</option><option value="all">All cards</option></select>
+    <button id="export" class="main">Save Excel file</button></div>
+  <button id="photos" class="plain">Save photos</button>
+  <p id="summary" class="small"></p>
+  <ul id="rows"></ul>
+  <button id="more" class="plain" hidden>Show more</button>
+  <button id="clear" class="plain danger">Delete all scans</button>
+</main>
+
+<dialog id="edit"><form method="dialog">
+  <img id="editPhoto" alt="Photo of the scanned card">
+  <p id="editWhy" class="small"></p>
+  <fieldset id="choices"><legend>Which card is it?</legend><div></div></fieldset>
+  <label class="wide">Search by name, set or number
+    <input id="query" type="search" autocomplete="off" enterkeyhint="search"></label>
+  <div class="fields"><label>Language <select id="eLanguage"></select></label><label>Condition <select id="eCondition"></select></label>
+  <label>Finish <select id="eFinish"></select></label><label class="tick"><input type="checkbox" id="eFirst"> First edition</label></div>
+  <menu><button id="remove" value="remove" class="plain danger">Delete</button><button value="cancel" class="plain">Cancel</button><button value="save" class="main">Save</button></menu>
+</form></dialog>
+
+<dialog id="photoBox"><form method="dialog"><h2>Save photos</h2>
+  <p class="small">Tap once to pack a file and again to save it. The Photo column in the Excel file gives each card's photo name.</p>
+  <div id="photoFiles"></div><menu><button value="close" class="plain">Close</button></menu></form></dialog>
+
+<dialog id="ask"><form method="dialog"><p id="askText"></p><menu><button value="no" class="plain">Cancel</button><button value="yes" class="main danger">Delete</button></menu></form></dialog>
+<p id="toast" role="alert" hidden></p>
+<script type="module" src="app.js"></script>
+</body>
+</html>

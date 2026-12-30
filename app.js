@@ -1,0 +1,562 @@
+import { DropDetector } from "./lib/drop-detector.js";
+import { makeXlsx } from "./lib/xlsx.js";
+import { zip } from "./lib/zip.js";
+import * as store from "./lib/store.js";
+
+const $ = (id) => document.getElementById(id);
+const LANGUAGES = ["English", "German", "French", "Italian", "Spanish", "Portuguese", "Dutch", "Polish", "Czech", "Hungarian", "Russian", "Japanese", "Korean", "Chinese", "Other"];
+const CONDITIONS = ["Mint", "Near Mint", "Excellent", "Good", "Light Played", "Played", "Poor"];
+const FINISHES = ["Normal", "Foil or holo", "Reverse holo"];
+const GAMES = { pokemon: "Pokémon", "pokemon-japan": "Pokémon (Japanese)", yugioh: "Yu-Gi-Oh!", mtg: "Magic" };
+
+// Starting values. They still have to be set from photos taken on the real slide.
+const SURE_SCORE = 0.7; // below this the match is weak
+const SURE_LEAD = 0.05; // smaller lead over the next printing means they look alike
+const REPRINT_LEAD = 0.12; // the same, when the next printing has the same name
+
+const detector = new DropDetector();
+const probe = Object.assign(document.createElement("canvas"), { width: 48, height: 64 });
+const probeContext = probe.getContext("2d", { willReadFrequently: true });
+let worker;
+let scans = [];
+let batch;
+let stream;
+let wakeLock;
+let sound;
+let scanning = false;
+let capturing = false;
+let shown = 60;
+const waiting = new Map();
+
+/* ---------- start ---------- */
+
+for (const [ids, values, chosen] of [[["language", "eLanguage"], LANGUAGES, "English"], [["condition", "eCondition"], CONDITIONS, "Near Mint"], [["finish", "eFinish"], FINISHES, "Normal"]]) {
+  for (const id of ids) $(id).replaceChildren(...values.map((v) => new Option(v, v, v === chosen, v === chosen)));
+}
+try {
+  const last = JSON.parse(localStorage.getItem("batch") ?? "{}");
+  for (const id of ["name", "game", "set", "language", "condition", "finish"]) if (last[id]) $(id).value = last[id];
+  $("first").checked = Boolean(last.first);
+} catch { /* no remembered batch */ }
+
+store.allScans().then((saved) => {
+  scans = saved;
+  // A card whose recognition was cut off (page closed) still needs checking.
+  for (const scan of scans) if (scan.status === "reading") Object.assign(scan, { status: "check", why: "Reading was interrupted" });
+  $("total").textContent = scans.length;
+}).catch(fail);
+
+function show(view) {
+  for (const id of ["setup", "scan", "list"]) $(id).hidden = id !== view;
+  $("total").textContent = scans.length;
+  scrollTo(0, 0);
+}
+
+let toastTimer;
+function toast(text) {
+  $("toast").textContent = text;
+  $("toast").hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $("toast").hidden = true; }, 6000);
+}
+function fail(error) {
+  console.error(error);
+  toast(error?.message ?? String(error));
+}
+
+/* ---------- recognition worker ---------- */
+
+function ask(message, transfer = []) {
+  if (!worker) {
+    worker = new Worker("recognise.worker.js", { type: "module" });
+    worker.onerror = (event) => {
+      const error = new Error(event.message || "The card reader stopped");
+      for (const { reject } of waiting.values()) reject(error);
+      waiting.clear();
+      worker = undefined;
+    };
+    worker.onmessage = ({ data }) => {
+      if (data.type === "progress") return setStatus("busy", data.text);
+      const key = `${data.type === "error" ? data.request : { ready: "load", identified: "identify", found: "find", setsFound: "sets" }[data.type]}:${data.id ?? ""}`;
+      const entry = waiting.get(key);
+      waiting.delete(key);
+      if (data.type === "error") entry?.reject(new Error(data.message));
+      else entry?.resolve(data);
+    };
+  }
+  return new Promise((resolve, reject) => {
+    waiting.set(`${message.type}:${message.id ?? ""}`, { resolve, reject });
+    worker.postMessage(message, transfer);
+  });
+}
+
+/* ---------- scanning ---------- */
+
+$("batch").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  batch = Object.fromEntries(["name", "game", "set", "language", "condition", "finish"].map((id) => [id, $(id).value.trim()]));
+  batch.first = $("first").checked;
+  try { localStorage.setItem("batch", JSON.stringify(batch)); } catch { /* private mode */ }
+  sound ??= new (window.AudioContext ?? window.webkitAudioContext)();
+  sound.resume();
+  show("scan");
+  setStatus("busy", "Starting the camera");
+  $("pause").textContent = "Pause";
+  updateCount();
+  try {
+    await startCamera();
+    await ask({ type: "load", game: batch.game });
+    if (batch.set) {
+      const { sets } = await ask({ type: "sets", text: batch.set });
+      if (!sets.length) throw new Error(`No set called "${batch.set}" in the ${GAMES[batch.game]} card list. Check the name or leave it empty.`);
+      toast(`Looking only in: ${sets.slice(0, 4).map((set) => `${set.name} (${set.cards} cards)`).join(", ")}${sets.length > 4 ? ` and ${sets.length - 4} more` : ""}`);
+    }
+    navigator.storage?.persist?.();
+    resume();
+  } catch (error) {
+    stopCamera();
+    show("setup");
+    fail(error);
+  }
+});
+
+async function startCamera() {
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error("The camera only works when this page is opened over https.");
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: { facingMode: "environment", width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
+  });
+  $("video").srcObject = stream;
+  await $("video").play();
+  const [track] = stream.getVideoTracks();
+  const zoom = track.getCapabilities?.().zoom;
+  $("zoomRow").hidden = !zoom;
+  if (zoom) {
+    Object.assign($("zoom"), { min: zoom.min, max: Math.min(zoom.max, 4), value: track.getSettings().zoom ?? 1 });
+    $("zoom").oninput = () => track.applyConstraints({ advanced: [{ zoom: Number($("zoom").value) }] }).catch(fail);
+  }
+  track.onended = () => {
+    if (!scanning) return;
+    scanning = false;
+    setStatus("busy", "The camera stopped. Tap Done and start again.");
+  };
+  await keepAwake();
+}
+
+async function keepAwake() {
+  try { wakeLock = await navigator.wakeLock?.request("screen"); } catch { /* not supported */ }
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    if (scanning) pause();
+  } else if (stream) {
+    keepAwake();
+    $("video").play().catch(() => {});
+  }
+});
+
+function stopCamera() {
+  scanning = false;
+  for (const track of stream?.getTracks() ?? []) track.stop();
+  stream = undefined;
+  wakeLock?.release?.();
+  wakeLock = undefined;
+}
+
+function setStatus(state, text) {
+  $("scan").dataset.state = state;
+  $("status").textContent = text;
+}
+
+function resume() {
+  detector.reset();
+  scanning = true;
+  $("pause").textContent = "Pause";
+  setStatus("busy", "Hold still, looking at the tray");
+  watch();
+}
+function pause() {
+  scanning = false;
+  $("pause").textContent = "Resume";
+  setStatus("busy", "Paused. You can empty the tray.");
+}
+$("pause").onclick = () => (scanning ? pause() : stream && batch && resume());
+$("shoot").onclick = () => stream && capture().catch(fail);
+$("finish-scan").onclick = () => {
+  stopCamera();
+  openList();
+};
+
+let watcher = 0;
+function watch() {
+  const mine = ++watcher;
+  const video = $("video");
+  const tick = () => {
+    if (!scanning || mine !== watcher) return;
+    if (!capturing) look(video);
+    if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(tick);
+    else requestAnimationFrame(tick);
+  };
+  tick();
+}
+
+function look(video) {
+  if (!video.videoWidth) return;
+  probeContext.drawImage(video, 0, 0, probe.width, probe.height);
+  const event = detector.push(grey(probeContext, probe.width, probe.height), performance.now());
+  if (event === "ready") setStatus("drop", "Drop a card");
+  else if (event === "moving") {
+    $("repeat").hidden = true;
+    setStatus("busy", "Wait");
+  } else if (event === "card") capture().catch(fail);
+  else if (event === "unchanged") {
+    $("repeat").hidden = !scans.some((scan) => scan.batch === batch.name);
+    if (!$("repeat").hidden) beep(240, 0.25);
+    setStatus("drop", "Drop a card");
+  }
+}
+
+function grey(context, width, height) {
+  const { data } = context.getImageData(0, 0, width, height);
+  const out = new Uint8Array(width * height);
+  for (let i = 0; i < out.length; i += 1) out[i] = data[i * 4] * 0.3 + data[i * 4 + 1] * 0.59 + data[i * 4 + 2] * 0.11;
+  return out;
+}
+
+// Takes three frames in a row and keeps the sharpest.
+async function capture() {
+  if (capturing) return;
+  capturing = true;
+  try {
+    let best;
+    for (let i = 0; i < 3; i += 1) {
+      if (i) await new Promise((resolve) => setTimeout(resolve, 60));
+      const bitmap = await createImageBitmap($("video"));
+      const score = sharpness(bitmap);
+      if (!best || score > best.score) {
+        best?.bitmap.close();
+        best = { bitmap, score };
+      } else bitmap.close();
+    }
+    const scan = { batch: batch.name, game: batch.game, set: batch.set, language: batch.language, condition: batch.condition, finish: batch.finish, first: batch.first, time: Date.now(), status: "reading", why: "", card: null, matches: [], score: null };
+    scan.id = await store.addScan(scan);
+    scans.push(scan);
+    updateCount();
+    beep(880, 0.08);
+    if (scanning) setStatus("drop", "Drop a card");
+    recognise(scan, best.bitmap); // carries on while the next card falls
+  } finally {
+    capturing = false;
+  }
+}
+
+const sharpCanvas = document.createElement("canvas");
+const sharpContext = sharpCanvas.getContext("2d", { willReadFrequently: true });
+function sharpness(bitmap) {
+  const width = 480;
+  const height = Math.round((bitmap.height / bitmap.width) * width);
+  if (sharpCanvas.width !== width || sharpCanvas.height !== height) Object.assign(sharpCanvas, { width, height });
+  sharpContext.drawImage(bitmap, 0, 0, width, height);
+  const pixels = grey(sharpContext, width, height);
+  let sum = 0;
+  for (let y = 1; y < height - 1; y += 2) {
+    for (let x = 1; x < width - 1; x += 1) {
+      const i = y * width + x;
+      const edge = 4 * pixels[i] - pixels[i - 1] - pixels[i + 1] - pixels[i - width] - pixels[i + width];
+      sum += edge * edge;
+    }
+  }
+  return sum;
+}
+
+async function recognise(scan, bitmap) {
+  try {
+    const result = await ask({ type: "identify", id: scan.id, set: scan.set, bitmap }, [bitmap]);
+    if (!scans.includes(scan)) return; // deleted meanwhile
+    await store.savePhoto(scan.id, result.photo);
+    scan.matches = result.matches.map((match) => ({ ...match, score: Math.round(match.score * 1000) / 1000 }));
+    Object.assign(scan, judge(result.found, scan.matches, result.outside));
+  } catch (error) {
+    Object.assign(scan, { status: "check", why: `Reading failed: ${error.message}` });
+  }
+  await store.saveScan(scan);
+  if (scan.status === "check") beep(330, 0.2);
+  showLatest(scan);
+}
+
+// Card lists write names like "Pikachu - 005/128" or "Pikachu (Staff)".
+const plainName = (card) => card.name.replace(/\s*(\(.*\)|\[.*\]|- [\w/]*\d[\w/]*)\s*/g, " ").trim().toLowerCase();
+
+function judge(found, matches, outside) {
+  if (!found) return { status: "check", why: "No card found in the photo", card: null, score: null };
+  const [first, second] = matches;
+  const base = { card: first ?? null, score: first?.score ?? null };
+  if (!first || first.score < SURE_SCORE) return { ...base, status: "check", why: "Weak match, or the card is face down" };
+  if (outside && outside.score - first.score >= SURE_LEAD) return { ...base, status: "check", why: `Looks more like ${outside.name} from ${outside.set || "another set"}` };
+  if (matches.slice(1).some((match) => plainName(match) === plainName(first) && first.score - match.score < REPRINT_LEAD)) return { ...base, status: "check", why: "This card has other printings that look alike" };
+  if (second && first.score - second.score < SURE_LEAD) return { ...base, status: "check", why: "Several printings look alike" };
+  return { ...base, status: "ok", why: "" };
+}
+
+$("countSame").onclick = async () => {
+  $("repeat").hidden = true;
+  const last = scans.filter((scan) => scan.batch === batch.name).at(-1);
+  if (!last) return;
+  if (last.status === "reading") return toast("The last card is still being read. Try again in a second.");
+  try {
+    const { id, ...copy } = structuredClone(last);
+    copy.time = Date.now();
+    copy.id = await store.addScan(copy);
+    const photo = await store.getPhoto(id);
+    if (photo) await store.savePhoto(copy.id, photo);
+    scans.push(copy);
+    updateCount();
+    beep(880, 0.08);
+  } catch (error) { fail(error); }
+};
+
+function updateCount() {
+  $("count").textContent = scans.filter((scan) => scan.batch === batch.name).length;
+}
+
+async function showLatest(scan) {
+  $("lastName").textContent = scan.card?.name ?? "Unknown card";
+  $("lastInfo").textContent = scan.status === "check" ? `To check: ${scan.why}` : describe(scan.card);
+  await setPhoto($("lastPhoto"), scan.id);
+  $("lastPhoto").hidden = false;
+}
+
+const describe = (card) => (card ? [card.set, card.number, card.rarity].filter(Boolean).join(" · ") : "");
+
+async function setPhoto(image, id) {
+  const bytes = await store.getPhoto(id);
+  if (image.src.startsWith("blob:")) URL.revokeObjectURL(image.src);
+  if (bytes) image.src = URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
+  else image.removeAttribute("src");
+}
+
+function beep(pitch, seconds) {
+  if (!sound) return;
+  const tone = sound.createOscillator();
+  const volume = sound.createGain();
+  tone.frequency.value = pitch;
+  volume.gain.setValueAtTime(0.25, sound.currentTime);
+  volume.gain.exponentialRampToValueAtTime(0.001, sound.currentTime + seconds);
+  tone.connect(volume).connect(sound.destination);
+  tone.start();
+  tone.stop(sound.currentTime + seconds);
+}
+
+/* ---------- list and checking ---------- */
+
+$("toList").onclick = openList;
+$("back").onclick = () => show("setup");
+$("filter").onchange = () => { shown = 60; drawList(); };
+$("more").onclick = () => { shown += 60; drawList(); };
+
+function openList() {
+  $("filter").value = scans.some((scan) => scan.status === "check") ? "check" : "all";
+  shown = 60;
+  show("list");
+  drawList();
+}
+
+function drawList() {
+  const toCheck = scans.filter((scan) => scan.status === "check");
+  const visible = $("filter").value === "check" ? toCheck : [...scans].reverse();
+  const reading = scans.filter((scan) => scan.status === "reading").length;
+  $("summary").textContent = `${scans.length} cards scanned, ${toCheck.length} to check${reading ? `, ${reading} still being read` : ""}.`;
+  for (const image of $("rows").querySelectorAll("img")) if (image.src) URL.revokeObjectURL(image.src);
+  $("rows").replaceChildren(...visible.slice(0, shown).map((scan) => {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    const image = Object.assign(document.createElement("img"), { alt: "" });
+    const text = document.createElement("div");
+    const name = Object.assign(document.createElement("strong"), { textContent: scan.card?.name ?? "Unknown card" });
+    const info = Object.assign(document.createElement("span"), { textContent: [describe(scan.card), scan.batch].filter(Boolean).join(" · ") });
+    text.append(name, info);
+    button.append(image, text, Object.assign(document.createElement("em"), { textContent: { check: "Check", reading: "Reading" }[scan.status] ?? "" }));
+    button.onclick = () => editScan(scan).catch(fail);
+    setPhoto(image, scan.id);
+    item.append(button);
+    return item;
+  }));
+  $("more").hidden = visible.length <= shown;
+  $("export").disabled = $("photos").disabled = !scans.length;
+}
+
+let editing;
+async function editScan(scan) {
+  if (scan.status === "reading") return toast("This card is still being read.");
+  editing = scan;
+  $("editWhy").textContent = scan.why;
+  $("query").value = "";
+  $("eLanguage").value = scan.language;
+  $("eCondition").value = scan.condition;
+  $("eFinish").value = scan.finish;
+  $("eFirst").checked = scan.first;
+  drawChoices(scan.card && !scan.matches.some((match) => match.id === scan.card.id) ? [scan.card, ...scan.matches] : scan.matches, scan.card?.id);
+  await setPhoto($("editPhoto"), scan.id);
+  $("edit").returnValue = "cancel";
+  $("edit").showModal();
+}
+
+let choices = [];
+function drawChoices(cards, chosen) {
+  choices = cards;
+  $("choices").querySelector("div").replaceChildren(...(cards.length ? cards.map((card) => {
+    const label = document.createElement("label");
+    const radio = Object.assign(document.createElement("input"), { type: "radio", name: "card", value: card.id, checked: card.id === chosen });
+    const text = document.createElement("span");
+    text.append(card.name, Object.assign(document.createElement("small"), { textContent: describe(card) }));
+    label.append(radio, text);
+    return label;
+  }) : [Object.assign(document.createElement("p"), { className: "small", textContent: "Nothing found. Try the name or the number on the card." })]));
+}
+
+let searchTimer;
+$("query").oninput = () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(async () => {
+    const text = $("query").value.trim();
+    const scan = editing;
+    if (!text) return drawChoices(scan.matches, scan.card?.id);
+    try {
+      await ask({ type: "load", game: scan.game });
+      const { cards } = await ask({ type: "find", id: scan.id, text });
+      if (editing === scan && $("query").value.trim() === text) drawChoices(cards, scan.card?.id);
+    } catch (error) { fail(error); }
+  }, 350);
+};
+$("query").onkeydown = (event) => { if (event.key === "Enter") event.preventDefault(); };
+
+$("edit").addEventListener("close", async () => {
+  const scan = editing;
+  const action = $("edit").returnValue;
+  try {
+    if (action === "remove") {
+      await store.deleteScan(scan.id);
+      scans = scans.filter((other) => other !== scan);
+    } else if (action === "save") {
+      const id = $("choices").querySelector("input:checked")?.value;
+      const card = choices.find((choice) => choice.id === id);
+      Object.assign(scan, { language: $("eLanguage").value, condition: $("eCondition").value, finish: $("eFinish").value, first: $("eFirst").checked });
+      if (card) Object.assign(scan, { card, status: "confirmed", why: "" });
+      else toast("Saved, but no card is chosen yet.");
+      await store.saveScan(scan);
+    }
+  } catch (error) { fail(error); }
+  drawList();
+});
+
+$("clear").onclick = () => {
+  $("askText").textContent = `Delete all ${scans.length} scans and their photos from this phone? Save the Excel file first if you need it.`;
+  $("ask").returnValue = "no";
+  $("ask").showModal();
+};
+$("ask").addEventListener("close", async () => {
+  if ($("ask").returnValue !== "yes") return;
+  try {
+    await store.deleteAll();
+    scans = [];
+    drawList();
+  } catch (error) { fail(error); }
+});
+
+/* ---------- Excel ---------- */
+
+function sheets() {
+  const seen = new Map();
+  const listings = new Map();
+  const rows = scans.map((scan) => {
+    const position = (seen.get(scan.batch) ?? 0) + 1;
+    seen.set(scan.batch, position);
+    const { card } = scan;
+    const place = `${scan.batch}, card ${position}`;
+    const details = [GAMES[scan.game], card?.name, card?.set, card?.number, card?.rarity, scan.language, scan.condition, scan.finish, scan.first ? "Yes" : "No"];
+    if (card && (scan.status === "ok" || scan.status === "confirmed")) {
+      const key = JSON.stringify([scan.game, card.id, scan.language, scan.condition, scan.finish, scan.first]);
+      const entry = listings.get(key) ?? { details, places: [], photos: [], id: card.id };
+      entry.places.push(place);
+      entry.photos.push(photoName(scan));
+      listings.set(key, entry);
+    }
+    return [scan.batch, position, ...details, { ok: "Recognised", confirmed: "Confirmed by you", check: "To check", reading: "To check" }[scan.status], scan.why, scan.score, scan.matches[1]?.score, photoName(scan), card?.id, new Date(scan.time).toLocaleString()];
+  });
+  const columns = ["Game", "Name", "Set", "Number", "Rarity", "Language", "Condition", "Finish", "First edition"];
+  return [
+    { name: "Listings", columns: [...columns, "Quantity", "Where", "Photos", "Card database ID"], rows: [...listings.values()].map(({ details, places, photos, id }) => [...details, places.length, places.join("; "), photos.join("; "), id]) },
+    { name: "Scans", columns: ["Box", "Position", ...columns, "Status", "Reason to check", "Match score", "Next best score", "Photo", "Card database ID", "Scanned"], rows },
+  ];
+}
+
+// Uses the scan's permanent number, so the name stays right if other scans are deleted.
+function photoName(scan) {
+  const box = scan.batch.replace(/[^\p{L}\p{N} _-]+/gu, "_").trim() || "Box";
+  return `${box} - ${String(scan.id).padStart(5, "0")}.jpg`;
+}
+
+function today() {
+  const now = new Date();
+  return [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((n) => String(n).padStart(2, "0")).join("-");
+}
+
+$("export").onclick = () => saveFile(makeXlsx(sheets()), `cards-${today()}.xlsx`).catch(fail);
+
+async function saveFile(blob, name) {
+  const file = new File([blob], name, { type: blob.type });
+  if (matchMedia("(pointer: coarse)").matches && navigator.canShare?.({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file] });
+      return;
+    } catch (error) {
+      if (error.name === "AbortError") return;
+    }
+  }
+  const link = Object.assign(document.createElement("a"), { href: URL.createObjectURL(file), download: name });
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+}
+
+/* ---------- photos ---------- */
+
+// One zip per 200 photos, so that a phone can hold each one in memory.
+const PHOTOS_PER_FILE = 200;
+
+$("photos").onclick = () => {
+  const boxes = Map.groupBy ? Map.groupBy(scans, (scan) => scan.batch) : scans.reduce((map, scan) => map.set(scan.batch, [...(map.get(scan.batch) ?? []), scan]), new Map());
+  const buttons = [];
+  for (const [box, cards] of boxes) {
+    for (let from = 0; from < cards.length; from += PHOTOS_PER_FILE) {
+      const part = cards.slice(from, from + PHOTOS_PER_FILE);
+      const label = `${box}, cards ${from + 1} to ${from + part.length}`;
+      const button = Object.assign(document.createElement("button"), { type: "button", textContent: label });
+      button.onclick = () => preparePhotos(button, label, part).catch((error) => {
+        button.disabled = false;
+        button.textContent = label;
+        fail(error);
+      });
+      buttons.push(button);
+    }
+  }
+  $("photoFiles").replaceChildren(...buttons);
+  $("photoBox").showModal();
+};
+$("photoBox").addEventListener("close", () => $("photoFiles").replaceChildren());
+
+// Two taps: phones only open the share sheet straight after a tap, and packing takes a while.
+async function preparePhotos(button, label, part) {
+  button.disabled = true;
+  button.textContent = `Packing ${label}`;
+  const files = { "cards.xlsx": new Uint8Array(await makeXlsx(sheets()).arrayBuffer()) };
+  for (const scan of part) {
+    const bytes = await store.getPhoto(scan.id);
+    if (bytes) files[photoName(scan)] = new Uint8Array(bytes);
+  }
+  const blob = zip(files);
+  const name = `photos ${label.replace(/[^\p{L}\p{N} ,_-]+/gu, "_")}.zip`;
+  button.disabled = false;
+  button.textContent = `Save ${label} (${Math.max(1, Math.round(blob.size / 1e6))} MB)`;
+  button.className = "main";
+  button.onclick = () => saveFile(blob, name).catch(fail);
+}
