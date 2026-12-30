@@ -1,17 +1,25 @@
 // Finds the card in a photo, straightens it and looks it up in the catalog.
 // Adapted from CollectorVision's scanner.worker.mjs (AGPL-3.0).
 //
-// in:  { type: "load", game } · { type: "identify", id, bitmap, set } · { type: "find", id, text } · { type: "sets", text }
+// in:  { type: "load", game } · { type: "identify", id, bitmap, set, mode } · { type: "find", id, text } · { type: "sets", text }
 // out: progress · ready · identified · found · setsFound · error
 
 import * as ort from "./vendor/ort.wasm.min.js";
 import { BrowserCatalogV2 } from "./lib/catalog-v2.js";
+import { compare, prepare } from "./lib/same-card.js";
 
 const DETECT = 384;
 const EMBED = 448;
 const PHOTO_W = 500;
 const PHOTO_H = 698;
 const MIN_SHARPNESS = 0.02;
+// Set from a test run with real cards. Two photos of one kind of card scored 0.78
+// or more against each other, two different cards 0.70 or less.
+const SAME_KIND = 0.74;
+const MOVED = 0.055; // share of the surroundings that shifted: 0.07 or more for a new copy, 0.03 or less otherwise
+const POOR = 0.5; // best match below this: look again before counting
+const FLAT = 5.5; // an empty dark tray has less contrast than this, cards had 7.9 or more
+const LOOK = { width: 282, height: 381, margin: 16 }; // small picture used to compare photos
 const MEAN = [0.485, 0.456, 0.406];
 const STD = [0.229, 0.224, 0.225];
 
@@ -52,7 +60,7 @@ async function handle(data) {
     }
     self.postMessage({ type: "ready", game: data.game, cards: catalog.cards.length });
   } else if (data.type === "identify") {
-    self.postMessage({ type: "identified", id: data.id, ...(await identify(data.bitmap, data.set)) });
+    self.postMessage({ type: "identified", id: data.id, ...(await identify(data.bitmap, data.set, data.mode)) });
   } else if (data.type === "sets") {
     self.postMessage({ type: "setsFound", sets: findSets(data.text) });
   } else if (data.type === "find") {
@@ -83,7 +91,16 @@ async function loadCatalog(game) {
   };
 }
 
-async function identify(bitmap, set) {
+// Photos of the card that was counted last (or of the tray at the start), newest
+// first. A new photo that shows the same thing is not another card.
+let seen = [];
+
+// mode: "tray"  remember what is there, count nothing
+//       "drop"  something landed; an unreadable photo is reported as "poor"
+//       "last"  the same, but count it even if it is hard to read
+//       "force" the person asked for this photo: always count it
+// The result's kind is "new", "same", "poor", "none" (no card) or "tray".
+async function identify(bitmap, set, mode) {
   const started = performance.now();
   const frame = new OffscreenCanvas(bitmap.width, bitmap.height);
   const context = frame.getContext("2d", { willReadFrequently: true });
@@ -92,8 +109,11 @@ async function identify(bitmap, set) {
 
   const corners = await findCard(frame);
   if (!corners) {
+    if (mode === "tray") seen = [];
+    if (mode !== "force") return { kind: mode === "tray" ? "tray" : "none" };
     const photo = await jpeg(frame, Math.min(1, 800 / Math.max(frame.width, frame.height)));
-    return { found: false, matches: [], photo, ms: Math.round(performance.now() - started) };
+    seen = [];
+    return { kind: "new", found: false, matches: [], photo, ms: Math.round(performance.now() - started) };
   }
   const pixels = context.getImageData(0, 0, frame.width, frame.height);
   const crop = straighten(pixels, corners, EMBED, EMBED);
@@ -102,6 +122,20 @@ async function identify(bitmap, set) {
   let upright = search(uprightCode);
   let turned = search(turnedCode);
   const flip = (turned[0]?.score ?? -1) > (upright[0]?.score ?? -1);
+  const score = Math.max(upright[0]?.score ?? -1, turned[0]?.score ?? -1);
+  const look = { code: uprightCode, turnedCode, ...smallPicture(pixels, corners) };
+  if (mode === "tray") {
+    seen = [look];
+    return { kind: "tray" };
+  }
+  let kind = "new";
+  if (mode !== "force") {
+    if (look.contrast < FLAT && score < 0.55) return { kind: "none" };
+    if (seen.some((old) => sameCard(old, look))) kind = "same";
+    else if (mode === "drop" && score < POOR) kind = "poor";
+  }
+  if (kind === "same") seen = [look, ...seen].slice(0, 4);
+  else if (kind === "new") seen = [look];
   // With a set chosen, offer only its cards, but report a better match elsewhere.
   let outside = null;
   if (set) {
@@ -112,12 +146,54 @@ async function identify(bitmap, set) {
   }
   const straight = straighten(pixels, flip ? [corners[2], corners[3], corners[0], corners[1]] : corners, PHOTO_W, PHOTO_H);
   return {
+    kind,
     found: true,
     matches: flip ? turned : upright,
     outside,
     photo: await jpeg(straight, 1),
     ms: Math.round(performance.now() - started),
   };
+}
+
+const dot = (a, b) => a.reduce((sum, value, i) => sum + value * b[i], 0);
+
+// Another copy of the same card shifts against the pile below it; a moved camera
+// or a change of light does not do that. When in doubt, say it is the same card:
+// the page then offers to count it.
+function sameCard(old, look) {
+  const alike = dot(old.code, look.code);
+  if (alike < SAME_KIND || dot(old.code, look.turnedCode) > alike) return false;
+  const there = compare(old.picture, look.picture, LOOK.margin);
+  const back = compare(look.picture, old.picture, LOOK.margin);
+  const checked = there.checked + back.checked;
+  return !checked || (there.moved + back.moved) / checked < MOVED;
+}
+
+// The card and a little of what surrounds it, in grey.
+function smallPicture(pixels, corners) {
+  const { width, height, margin } = LOOK;
+  const cx = corners.reduce((n, p) => n + p[0], 0) / 4;
+  const cy = corners.reduce((n, p) => n + p[1], 0) / 4;
+  const wider = 1 + (2 * margin) / (width - 2 * margin);
+  const taller = 1 + (2 * margin) / (height - 2 * margin);
+  const grow = (wider + taller) / 2;
+  const around = corners.map(([x, y]) => [cx + (x - cx) * grow, cy + (y - cy) * grow]);
+  const { data } = straighten(pixels, around, width * 2, height * 2).getContext("2d").getImageData(0, 0, width * 2, height * 2);
+  const grey = new Float32Array(width * height);
+  for (let y = 0; y < height * 2; y += 1) {
+    for (let x = 0; x < width * 2; x += 1) {
+      const i = (y * width * 2 + x) * 4;
+      grey[(y >> 1) * width + (x >> 1)] += (data[i] * 0.3 + data[i + 1] * 0.59 + data[i + 2] * 0.11) / 4;
+    }
+  }
+  let n = 0, sum = 0, squares = 0;
+  for (let y = Math.round(height * 0.21); y < height * 0.79; y += 1) {
+    for (let x = Math.round(width * 0.2); x < width * 0.8; x += 1) {
+      const v = grey[y * width + x];
+      n += 1; sum += v; squares += v * v;
+    }
+  }
+  return { picture: prepare(grey, width, height), contrast: Math.sqrt(Math.max(0, squares / n - (sum / n) ** 2)) };
 }
 
 function tensor(canvas, size) {
@@ -233,7 +309,9 @@ async function embed(crop, turn) {
   return values.map((value) => value / length);
 }
 
-const inSet = (card, set) => `${card.set} (${card.code})`.toLowerCase().includes(set.toLowerCase());
+// Some cards of a set are listed elsewhere, with the set in the name:
+// "Basic Fire Energy - 010 (30th Celebration)".
+const inSet = (card, set) => `${card.set} (${card.code}) ${(card.name.match(/\(.*?\)|\[.*?\]/g) ?? []).join(" ")}`.toLowerCase().includes(set.toLowerCase());
 
 function findSets(text) {
   const sets = new Map();

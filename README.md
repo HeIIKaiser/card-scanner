@@ -16,6 +16,7 @@ with an empty list. Export first.
 - `lib/drop-detector.js` watches a tiny copy of the video and reports when a new card lies still.
 - `app.js` keeps the sharpest of three frames, stores the scan and runs the screens.
 - `recognise.worker.js` finds the card, straightens it and compares it with the card list.
+- `lib/same-card.js` tells a moved phone from another copy of the same card, by whether the pile around the card shifted.
 - `lib/catalog-v2.js` downloads the card list for the chosen game and keeps it on the phone.
 - `lib/store.js` keeps scans and photos in the browser's storage on the phone.
 - `lib/drive.js` sends everything to Google Drive.

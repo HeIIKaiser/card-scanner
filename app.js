@@ -11,8 +11,10 @@ const CONDITIONS = ["Mint", "Near Mint", "Excellent", "Good", "Light Played", "P
 const FINISHES = ["Normal", "Foil or holo", "Reverse holo"];
 const GAMES = { pokemon: "Pokémon", "pokemon-japan": "Pokémon (Japanese)", yugioh: "Yu-Gi-Oh!", mtg: "Magic" };
 
-// Starting values. They still have to be set from photos taken on the real slide.
-const SURE_SCORE = 0.7; // below this the match is weak
+// Set from a first test run of 40 real cards in dim light.
+const SURE_SCORE = 0.7; // from here on a match is good
+const FAIR_SCORE = 0.6; // from here on it is good if nothing else comes close
+const FAIR_LEAD = 0.1;
 const SURE_LEAD = 0.05; // smaller lead over the next printing means they look alike
 const REPRINT_LEAD = 0.12; // the same, when the next printing has the same name
 
@@ -44,6 +46,7 @@ try {
 store.allScans().then((saved) => {
   scans = saved;
   // A card whose recognition was cut off (page closed) still needs checking.
+  // (Older versions saved cards before they were read.)
   for (const scan of scans) if (scan.status === "reading") Object.assign(scan, { status: "check", why: "Reading was interrupted" });
   $("total").textContent = scans.length;
 }).catch(fail);
@@ -98,6 +101,7 @@ $("batch").addEventListener("submit", async (event) => {
   event.preventDefault();
   batch = Object.fromEntries(["name", "game", "set", "language", "condition", "finish"].map((id) => [id, $(id).value.trim()]));
   batch.first = $("first").checked;
+  lastCounted = undefined;
   try { localStorage.setItem("batch", JSON.stringify(batch)); } catch { /* private mode */ }
   sound ??= new (window.AudioContext ?? window.webkitAudioContext)();
   sound.resume();
@@ -135,8 +139,12 @@ async function startCamera() {
   $("zoomRow").hidden = !zoom;
   if (zoom) {
     Object.assign($("zoom"), { min: zoom.min, max: Math.min(zoom.max, 4), value: track.getSettings().zoom ?? 1 });
-    $("zoom").oninput = () => track.applyConstraints({ advanced: [{ zoom: Number($("zoom").value) }] }).catch(fail);
+    $("zoom").oninput = () => adjustCamera().catch(fail);
   }
+  const torch = track.getCapabilities?.().torch;
+  $("light").hidden = !(Array.isArray(torch) ? torch.includes(true) : torch);
+  if (!$("light").hidden && light) await adjustCamera().catch(fail);
+  showLight();
   track.onended = () => {
     if (!scanning) return;
     scanning = false;
@@ -144,6 +152,34 @@ async function startCamera() {
   };
   await keepAwake();
 }
+
+// The phone's light stays on until it is switched off or scanning ends.
+let light = false;
+try { light = localStorage.getItem("light") === "on"; } catch { /* private mode */ }
+
+// Each call replaces the earlier settings, so zoom and light always go together.
+function adjustCamera() {
+  const settings = {};
+  if (!$("zoomRow").hidden) settings.zoom = Number($("zoom").value);
+  if (!$("light").hidden) settings.torch = light;
+  return stream.getVideoTracks()[0].applyConstraints({ advanced: [settings] });
+}
+function showLight() {
+  $("light").textContent = light ? "Light on" : "Light off";
+  $("light").setAttribute("aria-pressed", light);
+}
+$("light").onclick = async () => {
+  if (!stream) return;
+  light = !light;
+  try {
+    await adjustCamera();
+    try { localStorage.setItem("light", light ? "on" : "off"); } catch { /* private mode */ }
+  } catch (error) {
+    light = !light;
+    fail(error);
+  }
+  showLight();
+};
 
 async function keepAwake() {
   try { wakeLock = await navigator.wakeLock?.request("screen"); } catch { /* not supported */ }
@@ -154,6 +190,7 @@ document.addEventListener("visibilitychange", () => {
   } else if (stream) {
     keepAwake();
     $("video").play().catch(() => {});
+    if (light && !$("light").hidden) adjustCamera().catch(() => {}); // phones switch it off in the background
   }
 });
 
@@ -173,6 +210,8 @@ function setStatus(state, text) {
 function resume() {
   detector.reset();
   scanning = true;
+  again = false;
+  $("repeat").hidden = true;
   $("pause").textContent = "Pause";
   setStatus("busy", "Hold still, looking at the tray");
   watch();
@@ -183,7 +222,7 @@ function pause() {
   setStatus("busy", "Paused. You can empty the tray.");
 }
 $("pause").onclick = () => (scanning ? pause() : stream && batch && resume());
-$("shoot").onclick = () => stream && capture().catch(fail);
+$("shoot").onclick = () => stream && batch && capture("force").catch(fail);
 $("finish-scan").onclick = () => {
   stopCamera();
   openList();
@@ -206,16 +245,29 @@ function look(video) {
   if (!video.videoWidth) return;
   probeContext.drawImage(video, 0, 0, probe.width, probe.height);
   const event = detector.push(grey(probeContext, probe.width, probe.height), performance.now());
-  if (event === "ready") setStatus("drop", "Drop a card");
-  else if (event === "moving") {
-    $("repeat").hidden = true;
-    setStatus("busy", "Wait");
-  } else if (event === "card") capture().catch(fail);
+  if (event === "ready") capture("tray").catch(fail);
+  else if (event === "moving") setStatus("busy", "Wait");
+  else if (event === "card") capture().catch(fail);
   else if (event === "unchanged") {
-    $("repeat").hidden = !scans.some((scan) => scan.batch === batch.name);
-    if (!$("repeat").hidden) beep(240, 0.25);
-    setStatus("drop", "Drop a card");
+    offerCopy();
+    ready();
   }
+}
+
+function ready() {
+  if (scanning && !capturing) setStatus("drop", "Drop a card");
+}
+
+// The same card is still on top, or an identical one landed on it. A moving
+// phone causes this again and again, so the sound comes once per counted card.
+let lastCounted;
+let offeredFor;
+function offerCopy() {
+  if (!lastCounted || !scans.includes(lastCounted)) return;
+  $("repeat").hidden = false;
+  if (offeredFor === lastCounted) return;
+  offeredFor = lastCounted;
+  beep(240, 0.25);
 }
 
 function grey(context, width, height) {
@@ -225,9 +277,16 @@ function grey(context, width, height) {
   return out;
 }
 
-// Takes three frames in a row and keeps the sharpest.
-async function capture() {
+// Takes three frames in a row, keeps the sharpest and sends it to be read.
+let captures = 0;
+let reading = 0;
+let again = false;
+async function capture(mode = "drop") {
   if (capturing) return;
+  if (reading >= 3 && mode !== "force") { // slow phone: look again when it has caught up
+    again = true;
+    return;
+  }
   capturing = true;
   try {
     let best;
@@ -240,15 +299,12 @@ async function capture() {
         best = { bitmap, score };
       } else bitmap.close();
     }
-    const scan = { batch: batch.name, game: batch.game, set: batch.set, language: batch.language, condition: batch.condition, finish: batch.finish, first: batch.first, time: Date.now(), status: "reading", why: "", card: null, matches: [], score: null };
-    scan.id = await store.addScan(scan);
-    scans.push(scan);
-    updateCount();
-    beep(880, 0.08);
-    if (scanning) setStatus("drop", "Drop a card");
-    recognise(scan, best.bitmap); // carries on while the next card falls
+    const scan = { batch: batch.name, game: batch.game, set: batch.set, language: batch.language, condition: batch.condition, finish: batch.finish, first: batch.first, time: Date.now(), status: "check", why: "", card: null, matches: [], score: null };
+    captures += 1;
+    recognise(scan, best.bitmap, mode, captures); // carries on while the next card falls
   } finally {
     capturing = false;
+    ready();
   }
 }
 
@@ -271,19 +327,69 @@ function sharpness(bitmap) {
   return sum;
 }
 
-async function recognise(scan, bitmap) {
-  try {
-    const result = await ask({ type: "identify", id: scan.id, set: scan.set, bitmap }, [bitmap]);
-    if (!scans.includes(scan)) return; // deleted meanwhile
-    await store.savePhoto(scan.id, result.photo);
-    scan.matches = result.matches.map((match) => ({ ...match, score: Math.round(match.score * 1000) / 1000 }));
-    Object.assign(scan, judge(result.found, scan.matches, result.outside));
-  } catch (error) {
-    Object.assign(scan, { status: "check", why: `Reading failed: ${error.message}` });
+// Decisions are made in the order the photos were taken.
+let decided = Promise.resolve();
+function recognise(scan, bitmap, mode, number) {
+  reading += 1;
+  const answer = ask({ type: "identify", id: number, set: scan.set, mode, bitmap }, [bitmap]);
+  answer.catch(() => {}); // handled below
+  decided = decided.then(async () => {
+    let result;
+    try {
+      result = await answer;
+    } catch (error) {
+      result = { kind: mode === "tray" ? "tray" : "new", error };
+    }
+    await decide(scan, result, mode, number);
+  }).catch(fail).finally(() => {
+    reading -= 1;
+    if (again && scanning) {
+      again = false;
+      capture().catch(fail);
+    }
+  });
+}
+
+async function decide(scan, result, mode, number) {
+  if (result.kind === "tray") return;
+  if (result.kind === "none" || (result.kind === "poor" && scanning)) {
+    // Blurred, a hand in the way, or an empty tray. Look again unless a newer photo exists.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    if (!scanning || capturing || number !== captures) return;
+    if (mode === "drop") return capture("last");
+    $("lastInfo").textContent = "No card seen. If there is one, tap Take photo now.";
+    return;
   }
-  await store.saveScan(scan);
-  if (scan.status === "check") beep(330, 0.2);
-  showLatest(scan);
+  scan.matches = (result.matches ?? []).map((match) => ({ ...match, score: Math.round(match.score * 1000) / 1000 }));
+  Object.assign(scan, result.error ? { why: `Reading failed: ${result.error.message}` } : judge(result.found, scan.matches, result.outside));
+
+  if (result.kind === "same") {
+    const last = lastCounted;
+    if (!last || !scans.includes(last)) return;
+    // A clearer photo of the card that was already counted replaces the first one.
+    if (last.status !== "confirmed" && scan.score > (last.score ?? 0)) {
+      Object.assign(last, { card: scan.card, score: scan.score, status: scan.status, why: scan.why, matches: scan.matches });
+      await store.savePhoto(last.id, result.photo);
+      await store.saveScan(last);
+      showLatest(last);
+    }
+    offerCopy();
+    return;
+  }
+  scan.id = await store.addScan(scan);
+  if (result.photo) await store.savePhoto(scan.id, result.photo);
+  await count(scan);
+  if (scan.status === "check") beep(330, 0.2, 0.12);
+}
+
+async function count(scan) {
+  scans.push(scan);
+  lastCounted = scan;
+  $("repeat").hidden = true;
+  updateCount();
+  beep(880, 0.08);
+  await showLatest(scan);
+  if (!$("list").hidden) drawList();
 }
 
 // Card lists write names like "Pikachu - 005/128" or "Pikachu (Staff)".
@@ -293,7 +399,7 @@ function judge(found, matches, outside) {
   if (!found) return { status: "check", why: "No card found in the photo", card: null, score: null };
   const [first, second] = matches;
   const base = { card: first ?? null, score: first?.score ?? null };
-  if (!first || first.score < SURE_SCORE) return { ...base, status: "check", why: "Weak match, or the card is face down" };
+  if (!first || first.score < FAIR_SCORE || (first.score < SURE_SCORE && first.score - (second?.score ?? 0) < FAIR_LEAD)) return { ...base, status: "check", why: "Weak match, or the card is face down" };
   if (outside && outside.score - first.score >= SURE_LEAD) return { ...base, status: "check", why: `Looks more like ${outside.name} from ${outside.set || "another set"}` };
   if (matches.slice(1).some((match) => plainName(match) === plainName(first) && first.score - match.score < REPRINT_LEAD)) return { ...base, status: "check", why: "This card has other printings that look alike" };
   if (second && first.score - second.score < SURE_LEAD) return { ...base, status: "check", why: "Several printings look alike" };
@@ -302,18 +408,14 @@ function judge(found, matches, outside) {
 
 $("countSame").onclick = async () => {
   $("repeat").hidden = true;
-  const last = scans.filter((scan) => scan.batch === batch.name).at(-1);
-  if (!last) return;
-  if (last.status === "reading") return toast("The last card is still being read. Try again in a second.");
+  if (!lastCounted || !scans.includes(lastCounted)) return;
   try {
-    const { id, ...copy } = structuredClone(last);
+    const { id, ...copy } = structuredClone(lastCounted);
     copy.time = Date.now();
     copy.id = await store.addScan(copy);
     const photo = await store.getPhoto(id);
     if (photo) await store.savePhoto(copy.id, photo);
-    scans.push(copy);
-    updateCount();
-    beep(880, 0.08);
+    await count(copy);
   } catch (error) { fail(error); }
 };
 
@@ -337,16 +439,17 @@ async function setPhoto(image, id) {
   else image.removeAttribute("src");
 }
 
-function beep(pitch, seconds) {
+function beep(pitch, seconds, wait = 0) {
   if (!sound) return;
+  const start = sound.currentTime + wait;
   const tone = sound.createOscillator();
   const volume = sound.createGain();
   tone.frequency.value = pitch;
-  volume.gain.setValueAtTime(0.25, sound.currentTime);
-  volume.gain.exponentialRampToValueAtTime(0.001, sound.currentTime + seconds);
+  volume.gain.setValueAtTime(0.25, start);
+  volume.gain.exponentialRampToValueAtTime(0.001, start + seconds);
   tone.connect(volume).connect(sound.destination);
-  tone.start();
-  tone.stop(sound.currentTime + seconds);
+  tone.start(start);
+  tone.stop(start + seconds);
 }
 
 /* ---------- list and checking ---------- */
