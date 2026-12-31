@@ -102,7 +102,9 @@ $("batch").addEventListener("submit", async (event) => {
   event.preventDefault();
   batch = Object.fromEntries(["name", "game", "set", "language", "condition", "finish"].map((id) => [id, $(id).value.trim()]));
   batch.first = $("first").checked;
+  counted = [];
   lastCounted = undefined;
+  showUndo();
   try { localStorage.setItem("batch", JSON.stringify(batch)); } catch { /* private mode */ }
   sound ??= new (window.AudioContext ?? window.webkitAudioContext)();
   sound.resume();
@@ -264,6 +266,7 @@ function ready() {
 
 // The same card is still on top, or an identical one landed on it. A moving
 // phone causes this again and again, so the sound comes once per counted card.
+let counted = []; // in this session, so that they can be undone one by one
 let lastCounted;
 let offeredFor;
 function offerCopy() {
@@ -359,6 +362,7 @@ function recognise(scan, bitmap, mode, number, passed) {
 
 async function decide(scan, result, mode, number, passed) {
   if (result.kind === "tray") return;
+  if (result.quiet) return;
   if (result.kind === "none") {
     // A hand in the way or an empty tray.
     covered ||= passed; // the next photo still has to know
@@ -384,7 +388,7 @@ async function decide(scan, result, mode, number, passed) {
   }
   scan.id = await store.addScan(scan);
   if (result.photo) await store.savePhoto(scan.id, result.photo);
-  await count(scan);
+  await count(scan, number);
   if (scan.status === "check") beep(330, 0.2, 0.12);
   if (result.poor) lookAgain(number, "drop"); // a better photo replaces this one
 }
@@ -396,9 +400,11 @@ function lookAgain(number, mode) {
   }, 500);
 }
 
-async function count(scan) {
+async function count(scan, number = null) {
   scans.push(scan);
+  counted.push({ scan, number });
   lastCounted = scan;
+  showUndo();
   $("repeat").hidden = true;
   updateCount();
   beep(880, 0.08);
@@ -418,6 +424,43 @@ function judge(found, matches, outside, set) {
   if (matches.slice(1).some((match) => plainName(match) === plainName(first) && first.score - match.score < REPRINT_LEAD)) return { ...base, status: "check", why: "This card has other printings that look alike" };
   if (second && first.score - second.score < SURE_LEAD) return { ...base, status: "check", why: "Several printings look alike" };
   return { ...base, status: "ok", why: "" };
+}
+
+function showUndo() {
+  $("undo").disabled = !counted.some(({ scan }) => scans.includes(scan));
+}
+
+// Takes back the card shown at the bottom; again for the one before it.
+$("undo").onclick = async () => {
+  $("undo").disabled = true;
+  counted = counted.filter(({ scan }) => scans.includes(scan));
+  const last = counted.pop();
+  if (!last) return;
+  try {
+    await removeScans([last.scan]);
+    if (last.number !== null) worker?.postMessage({ type: "undo", number: last.number });
+    $("repeat").hidden = true;
+    lastCounted = counted.at(-1)?.scan;
+    if (lastCounted) await showLatest(lastCounted);
+    else {
+      $("lastPhoto").hidden = true;
+      $("lastName").textContent = "No cards yet";
+      $("lastInfo").textContent = "Drop a card and wait for the beep.";
+    }
+    updateCount();
+    toast(`Removed: ${last.scan.card?.name ?? "Unknown card"}. If it was a real card, drop it again.`);
+  } catch (error) {
+    counted.push(last);
+    fail(error);
+  }
+  showUndo();
+};
+
+async function removeScans(gone) {
+  for (const scan of gone) {
+    await store.deleteScan(scan.id);
+    scans = scans.filter((other) => other !== scan);
+  }
 }
 
 $("countSame").onclick = async () => {
@@ -470,10 +513,40 @@ function beep(pitch, seconds, wait = 0) {
 
 $("toList").onclick = openList;
 $("back").onclick = () => show("setup");
-$("filter").onchange = () => { shown = 60; drawList(); };
+$("filter").onchange = () => { shown = 60; if (selected) selected = new Set(); drawList(); };
 $("more").onclick = () => { shown += 60; drawList(); };
 
+// Cards ticked for removal, or null when not selecting.
+let selected = null;
+$("select").onclick = () => {
+  selected = selected ? null : new Set();
+  drawList();
+};
+$("selectAll").onclick = () => {
+  const all = listed();
+  selected = new Set(all.every((scan) => selected.has(scan)) ? [] : all);
+  drawList();
+};
+$("removeSelected").onclick = () => {
+  const gone = [...selected].filter((scan) => scans.includes(scan));
+  const cards = gone.length === 1 ? "this card" : `these ${gone.length} cards`;
+  confirmDelete(`Remove ${cards} and the photos from the list? The Excel file will not have them either.`, async () => {
+    await removeScans(gone);
+    selected = null;
+  });
+};
+const listed = () => ($("filter").value === "check" ? scans.filter((scan) => scan.status === "check") : [...scans].reverse());
+
+function drawSelection() {
+  $("select").textContent = selected ? "Cancel" : "Select cards to remove";
+  $("select").disabled = sending || (!selected && !scans.length);
+  $("selection").hidden = !selected;
+  $("removeSelected").textContent = `Remove ${selected?.size ?? 0}`;
+  $("removeSelected").disabled = !selected?.size || sending;
+}
+
 function openList() {
+  selected = null;
   $("filter").value = scans.some((scan) => scan.status === "check") ? "check" : "all";
   shown = 60;
   $("drive").hidden = !GOOGLE_CLIENT_ID;
@@ -484,7 +557,7 @@ function openList() {
 
 function drawList() {
   const toCheck = scans.filter((scan) => scan.status === "check");
-  const visible = $("filter").value === "check" ? toCheck : [...scans].reverse();
+  const visible = listed();
   const reading = scans.filter((scan) => scan.status === "reading").length;
   $("summary").textContent = `${scans.length} cards scanned, ${toCheck.length} to check${reading ? `, ${reading} still being read` : ""}.`;
   for (const image of $("rows").querySelectorAll("img")) if (image.src) URL.revokeObjectURL(image.src);
@@ -497,14 +570,22 @@ function drawList() {
     const info = Object.assign(document.createElement("span"), { textContent: [describe(scan.card), scan.batch].filter(Boolean).join(" · ") });
     text.append(name, info);
     button.append(image, text, Object.assign(document.createElement("em"), { textContent: { check: "Check", reading: "Reading" }[scan.status] ?? "" }));
-    button.onclick = () => editScan(scan).catch(fail);
+    if (selected) {
+      button.setAttribute("aria-pressed", selected.has(scan));
+      button.onclick = () => {
+        if (!selected.delete(scan)) selected.add(scan);
+        button.setAttribute("aria-pressed", selected.has(scan));
+        drawSelection();
+      };
+    } else button.onclick = () => editScan(scan).catch(fail);
     setPhoto(image, scan.id);
     item.append(button);
     return item;
   }));
   $("more").hidden = visible.length <= shown;
   $("export").disabled = $("photos").disabled = !scans.length;
-  $("drive").disabled = !scans.length || sending;
+  $("drive").disabled = !canSend();
+  drawSelection();
 }
 
 let editing;
@@ -557,8 +638,7 @@ $("edit").addEventListener("close", async () => {
   const action = $("edit").returnValue;
   try {
     if (action === "remove") {
-      await store.deleteScan(scan.id);
-      scans = scans.filter((other) => other !== scan);
+      await removeScans([scan]);
     } else if (action === "save") {
       const id = $("choices").querySelector("input:checked")?.value;
       const card = choices.find((choice) => choice.id === id);
@@ -571,18 +651,25 @@ $("edit").addEventListener("close", async () => {
   drawList();
 });
 
-$("clear").onclick = () => {
-  $("askText").textContent = `Delete all ${scans.length} scans and their photos from this phone? Save the Excel file first if you need it.`;
+let onConfirm;
+function confirmDelete(text, action) {
+  onConfirm = action;
+  $("askText").textContent = text;
   $("ask").returnValue = "no";
   $("ask").showModal();
-};
+}
+
+$("clear").onclick = () => confirmDelete(`Delete all ${scans.length} scans and their photos from this phone? Save the Excel file first if you need it.`, async () => {
+  await store.deleteAll();
+  localStorage.removeItem("collection"); // the next cards get a new folder in Drive
+  $("driveState").hidden = true;
+  scans = [];
+  selected = null;
+});
 $("ask").addEventListener("close", async () => {
   if ($("ask").returnValue !== "yes") return;
   try {
-    await store.deleteAll();
-    localStorage.removeItem("collection"); // the next cards get a new folder in Drive
-    $("driveState").hidden = true;
-    scans = [];
+    await onConfirm();
     drawList();
   } catch (error) { fail(error); }
 });
@@ -689,6 +776,9 @@ async function preparePhotos(button, label, part) {
 
 let sending = false;
 
+// With every card removed, sending still clears them from the folder in Drive.
+const canSend = () => !sending && (scans.length > 0 || localStorage.getItem("collection") !== null);
+
 // All cards scanned since the last "Delete all scans" share one Drive folder.
 function collection() {
   let saved;
@@ -706,6 +796,8 @@ $("drive").onclick = async () => {
   const state = $("driveState");
   const say = (text) => { state.hidden = false; state.textContent = text; };
   sending = true;
+  selected = null;
+  drawList();
   $("drive").disabled = $("clear").disabled = true;
   try {
     const signedIn = drive.signIn(GOOGLE_CLIENT_ID); // first, while the tap still counts
@@ -713,13 +805,13 @@ $("drive").onclick = async () => {
     await signedIn;
     await keepAwake();
     say("Sending the Excel file");
-    const link = await drive.sendAll({
+    const { link, trashed } = await drive.sendAll({
       ...collection(),
       excel: await makeSmallXlsx(sheets()),
       photos: scans.filter((scan) => scan.status !== "reading").map((scan) => ({ name: photoName(scan), read: () => store.getPhoto(scan.id) })),
       onProgress: (done, all) => say(`Sending photos: ${done} of ${all}. Keep this page open.`),
     });
-    say("Everything is in Google Drive. ");
+    say(`Everything is in Google Drive. ${trashed ? `${trashed} removed ${trashed === 1 ? "photo is" : "photos are"} now in Drive's bin. ` : ""}`);
     state.append(Object.assign(document.createElement("a"), { href: link, target: "_blank", rel: "noopener", textContent: "Open the folder" }));
   } catch (error) {
     console.error(error);
@@ -727,7 +819,7 @@ $("drive").onclick = async () => {
   } finally {
     sending = false;
     $("clear").disabled = false;
-    $("drive").disabled = !scans.length;
+    drawList();
     if (!stream) {
       wakeLock?.release?.();
       wakeLock = undefined;

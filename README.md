@@ -53,7 +53,7 @@ cd ~/apps/card-scanner && bash deploy/update.sh
 
 ## Known limits
 
-- `SURE_SCORE` and `SURE_LEAD` in `app.js` are guesses until tested with real photos.
+- The match limits at the top of `app.js` and `recognise.worker.js` were set from two small tests with real cards.
 - It does not read the printed set code yet. Reprints with the same picture go to "To check".
 - A pile can be limited to one set. A clearly better match from another set still goes to "To check".
 - Condition, language and finish are chosen per pile, not recognised.

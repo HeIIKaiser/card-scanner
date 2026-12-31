@@ -38,7 +38,7 @@
     <p id="status" role="status">Starting the camera</p></div>
   <section id="latest"><img id="lastPhoto" alt="" hidden>
     <div><strong id="lastName">No cards yet</strong><span id="lastInfo">Drop a card and wait for the beep.</span></div>
-    <output id="count">0</output></section>
+    <button id="undo" disabled>Undo</button><output id="count">0</output></section>
   <div id="repeat" hidden><span>Same card as before, not counted again. Did you drop another copy?</span><button id="countSame">Count it</button></div>
   <button id="light" aria-pressed="false" hidden>Light off</button>
   <label id="zoomRow" hidden>Zoom <input id="zoom" type="range" step="0.1"></label>
@@ -53,6 +53,8 @@
   <p id="driveState" class="small" role="status" hidden></p>
   <button id="photos" class="plain">Save photos</button>
   <p id="summary" class="small"></p>
+  <button id="select" class="plain">Select cards to remove</button>
+  <div id="selection" class="bar" hidden><button id="selectAll">Select all</button><button id="removeSelected" class="main danger">Remove 0</button></div>
   <ul id="rows"></ul>
   <button id="more" class="plain" hidden>Show more</button>
   <button id="clear" class="plain danger">Delete all scans</button>

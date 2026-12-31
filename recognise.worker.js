@@ -1,7 +1,7 @@
 // Finds the card in a photo, straightens it and looks it up in the catalog.
 // Adapted from CollectorVision's scanner.worker.mjs (AGPL-3.0).
 //
-// in:  { type: "load", game } · { type: "identify", id, bitmap, set, mode, covered } · { type: "find", id, text } · { type: "sets", text }
+// in:  { type: "load", game } · { type: "identify", id, bitmap, set, mode, covered } · { type: "find", id, text } · { type: "sets", text } · { type: "undo", number }
 // out: progress · ready · identified · found · setsFound · error
 
 import * as ort from "./vendor/ort.wasm.min.js";
@@ -61,7 +61,9 @@ async function handle(data) {
     }
     self.postMessage({ type: "ready", game: data.game, cards: catalog.cards.length });
   } else if (data.type === "identify") {
-    self.postMessage({ type: "identified", id: data.id, ...(await identify(data.bitmap, data.set, data.mode, data.covered)) });
+    self.postMessage({ type: "identified", id: data.id, ...(await identify(data.bitmap, data.set, data.mode, data.covered, data.id)) });
+  } else if (data.type === "undo") {
+    undo(data.number);
   } else if (data.type === "sets") {
     self.postMessage({ type: "setsFound", sets: findSets(data.text) });
   } else if (data.type === "find") {
@@ -95,7 +97,35 @@ async function loadCatalog(game) {
 // Photos of the card that was counted last (or of the tray at the start), newest
 // first. A new photo that shows the same thing is not another card.
 let seen = [];
-let provisional = false; // the last counted card was hard to read
+let seenNumber = null; // the photo in which that card was counted
+let provisional = false; // that card was hard to read
+let below = []; // the same for the cards counted before it, newest last
+let undone = []; // cards the person took back since the last count
+
+// The person took back a counted card. It may still be on top, may be dropped
+// again, or may be lifted off so that the card below it shows.
+function undo(number) {
+  if (seen.length && seenNumber === number) {
+    undone.push({ seen, provisional });
+    ({ seen, seenNumber, provisional } = below.pop() ?? { seen: [], seenNumber: null, provisional: false });
+  } else below = below.filter((card) => card.seenNumber !== number);
+}
+
+function onTop(looks, number, unclear) {
+  if (seen.length) below = [...below, { seen, seenNumber, provisional }].slice(-20);
+  seen = looks;
+  seenNumber = number;
+  provisional = unclear;
+  undone = [];
+}
+
+function atStart(looks) {
+  below = [];
+  undone = [];
+  seen = looks;
+  seenNumber = null;
+  provisional = false;
+}
 
 // mode: "tray"  remember what is there, count nothing
 //       "drop"  something may have landed
@@ -103,7 +133,7 @@ let provisional = false; // the last counted card was hard to read
 // covered: whether something passed in front of the camera before this photo.
 // The result's kind is "new", "same", "none" (no card) or "tray". With "same", unsure means
 // that it may be another copy after all. poor asks for another photo.
-async function identify(bitmap, set, mode, covered) {
+async function identify(bitmap, set, mode, covered, number) {
   const started = performance.now();
   const frame = new OffscreenCanvas(bitmap.width, bitmap.height);
   const context = frame.getContext("2d", { willReadFrequently: true });
@@ -112,10 +142,10 @@ async function identify(bitmap, set, mode, covered) {
 
   const corners = await findCard(frame);
   if (!corners) {
-    if (mode === "tray") seen = [];
+    if (mode === "tray") atStart([]);
     if (mode !== "force") return { kind: mode === "tray" ? "tray" : "none" };
     const photo = await jpeg(frame, Math.min(1, 800 / Math.max(frame.width, frame.height)));
-    seen = [];
+    onTop([], number, false);
     return { kind: "new", found: false, matches: [], photo, ms: Math.round(performance.now() - started) };
   }
   const pixels = context.getImageData(0, 0, frame.width, frame.height);
@@ -129,28 +159,31 @@ async function identify(bitmap, set, mode, covered) {
   const best = (flip ? turned : upright)[0]?.id;
   const look = { best, code: uprightCode, turnedCode, ...smallPicture(pixels, corners) };
   if (mode === "tray") {
-    provisional = false;
-    seen = [look];
+    atStart([look]);
     return { kind: "tray" };
   }
   let kind = "new";
   let unsure = false;
   if (mode !== "force") {
     if ((look.contrast < FLAT || look.contrast < PLAIN * look.brightness) && score < 0.55) return { kind: "none" };
+    // The card that was taken back is still there: leave it out. If it is dropped
+    // again, something falls past the camera and it counts.
+    if (!covered && undone.some((card) => card.provisional || card.seen.some((old) => sameKind(old, look, covered)))) return { kind: "none", quiet: true };
     // Another copy has to fall past the camera and shift against the pile below it.
     // A shaking phone or slide does only one of the two, so then the page asks.
     const alike = seen.filter((old) => sameKind(old, look, covered));
     if (alike.length) {
       const shifted = alike.every((old) => hasShifted(old, look));
-      if (!(shifted && covered)) kind = "same";
+      // Lifting a card off also moves the pile, so after an undo this only asks.
+      if (!(shifted && covered) || undone.length) kind = "same";
       unsure = shifted || covered;
     }
     // A second look at a card that was hard to read the first time.
     if (kind === "new" && !covered && provisional && seen.length) kind = "same";
   }
   if (kind === "same") seen = [look, ...seen].slice(0, 4);
-  else seen = [look];
-  provisional = kind === "new" ? score < POOR : provisional && score < POOR;
+  else onTop([look], number, score < POOR);
+  if (score >= POOR) provisional = false;
   // With a set chosen, offer only its cards, but report a better match elsewhere.
   let outside = null;
   if (set) {

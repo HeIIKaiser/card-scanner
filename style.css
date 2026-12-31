@@ -30,6 +30,8 @@ button.danger{color:var(--bad)}button.main.danger{background:var(--bad);color:#f
 #latest div{flex:1;display:grid}
 #latest span{font-size:15px;color:#c9d6cf}
 #latest strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#undo{background:#2a5a47;color:#fff}
+button:disabled{opacity:.45}
 #count{font-size:44px;font-weight:700;font-variant-numeric:tabular-nums}
 #repeat{display:flex;align-items:center;gap:12px;margin:0 16px;font-size:15px}
 #zoomRow{display:flex;padding:0 16px;color:#fff}#zoom{flex:1}
@@ -41,6 +43,9 @@ button.danger{color:var(--bad)}button.main.danger{background:var(--bad);color:#f
 #drive{margin-top:10px}
 #rows{list-style:none;margin:0;padding:0}
 #rows button{display:grid;grid-template-columns:44px 1fr auto;align-items:center;gap:12px;width:100%;padding:8px 0;background:none;border-bottom:1px solid var(--line);border-radius:0;font-weight:400;text-align:start}
+#rows button[aria-pressed]{padding-left:38px;position:relative}#rows button[aria-pressed]::before{content:"";position:absolute;left:4px;top:50%;width:24px;height:24px;margin-top:-12px;border:2px solid var(--soft);border-radius:6px}
+#rows button[aria-pressed=true]{background:#f6dfdc}#rows button[aria-pressed=true]::before{content:"✓";border-color:var(--bad);background:var(--bad);color:#fff;font-weight:700;line-height:20px;text-align:center}
+#selection{position:sticky;top:0;z-index:2;margin:0;padding:8px 0;background:var(--paper);grid-template-columns:1fr 1fr}
 #rows img{width:44px;height:61px;object-fit:cover;border-radius:3px;background:var(--line)}
 #rows strong,#rows span{display:block;overflow-wrap:anywhere}
 #rows span{font-size:14px;color:var(--soft)}
@@ -56,5 +61,6 @@ fieldset{margin:0 0 12px;padding:0;border:0}legend{font-weight:600}
 #choices small{display:block;color:var(--soft)}
 .fields{margin:12px 0}
 menu{display:flex;justify-content:flex-end;gap:14px;margin:12px 0 0;padding:0}#remove{margin-inline-end:auto}
-#toast{position:fixed;inset:auto 14px max(90px,env(safe-area-inset-bottom));z-index:9;margin:auto;max-width:560px;padding:14px 16px;border-radius:10px;background:#14201b;color:#fff}
+#toast{position:fixed;pointer-events:none;inset:auto 14px max(90px,env(safe-area-inset-bottom));z-index:9;margin:auto;max-width:560px;padding:14px 16px;border-radius:10px;background:#14201b;color:#fff}
+#scan:not([hidden])~#toast{inset:max(70px,calc(env(safe-area-inset-top) + 60px)) 14px auto}
 h2{margin:0;font-size:22px}#photoFiles{display:grid;gap:10px}
